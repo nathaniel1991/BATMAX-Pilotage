@@ -446,4 +446,134 @@ function getClockNow(){try{return new Date(new Date().toLocaleString('en-US',{ti
  const calHead=document.getElementById('mcMonthFr');if(calHead&&!calHead.textContent)calHead.textContent=cw('calendar');const holidayBox=document.getElementById('mcHolidays');if(holidayBox&&!holidayBox.dataset.ready)holidayBox.textContent=cw('holidays');const weekEls=document.querySelectorAll('.mc-week span');const baseSunday=new Date(2024,0,7);weekEls.forEach((el,i)=>{const d=new Date(2024,0,8+i);el.textContent=localDate(d,{weekday:'short'}).replace('.','')});render();applyClockCalendarPrefs();setInterval(()=>{const c=document.getElementById('managerClock');if(c){try{c.textContent=new Intl.DateTimeFormat(appPrefs.language==='mg'?'mg-MG':appPrefs.language==='en'?'en-GB':appPrefs.language==='it'?'it-IT':appPrefs.language==='es'?'es-ES':appPrefs.language==='de'?'de-DE':'fr-FR',{timeZone:appPrefs.clockTimezone||'Indian/Antananarivo',hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(new Date())}catch(e){c.textContent=new Date().toLocaleTimeString()}}},1000);
 })();
 </script>
+<script type="module">
+  import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+  import {
+    getFirestore,
+    doc,
+    getDoc,
+    setDoc,
+    onSnapshot,
+    serverTimestamp
+  } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+
+  // 1. Remplacez ces valeurs par la configuration Web de votre projet Firebase
+  const FIRESTORE_CONFIG = {
+    apiKey: "VOTRE_API_KEY",
+    authDomain: "batmax-academy-fbed6.firebaseapp.com",
+    projectId: "batmax-academy-fbed6",
+    storageBucket: "batmax-academy-fbed6.appspot.com",
+    messagingSenderId: "VOTRE_SENDER_ID",
+    appId: "VOTRE_APP_ID"
+  };
+
+  const app = getApps().length ? getApps()[0] : initializeApp(FIRESTORE_CONFIG);
+  const db = getFirestore(app);
+
+  // Collections et documents recommandés dans Firestore
+  const COL_WORKSPACE = "batmax_workspace";
+  const DOC_PILOTAGE = doc(db, COL_WORKSPACE, "pilotage_state");
+  const DOC_PREFS = doc(db, COL_WORKSPACE, "manager_prefs");
+
+  /**
+   * Sauvegarde l'état local (agents, audits, historique, sampleRate) vers Firestore
+   * tout en conservant localStorage comme cache local.
+   */
+  async function pushPilotageToFirestore(payload = {}) {
+    try {
+      const dataToSave = {
+        agents: payload.agents ?? (window.local?.agents || []),
+        audits: payload.audits ?? (window.local?.audits || []),
+        history: payload.history ?? (window.local?.history || []),
+        sampleRate: payload.sampleRate ?? (window.local?.sampleRate ?? 10),
+        updatedAt: serverTimestamp()
+      };
+      await setDoc(DOC_PILOTAGE, dataToSave, { merge: true });
+    } catch (err) {
+      console.warn("[Firestore] Écriture Pilotage impossible (mode hors ligne / règles) :", err);
+    }
+  }
+
+  /**
+   * Lecture ponctuelle d'un document Firestore avec repli localStorage
+   */
+  async function pullPilotageFromFirestore() {
+    try {
+      const snap = await getDoc(DOC_PILOTAGE);
+      if (snap.exists()) {
+        const remote = snap.data();
+        if (typeof window.local === "object" && window.local) {
+          if (Array.isArray(remote.agents)) window.local.agents = remote.agents;
+          if (Array.isArray(remote.audits)) window.local.audits = remote.audits;
+          if (Array.isArray(remote.history)) window.local.history = remote.history;
+          if (typeof remote.sampleRate === "number") window.local.sampleRate = remote.sampleRate;
+          window.local.lastSync = new Date().toISOString();
+          if (typeof window.saveLocal === "function") window.saveLocal();
+          if (typeof window.render === "function") window.render();
+          if (typeof window.renderHistory === "function") window.renderHistory();
+        }
+        return remote;
+      }
+    } catch (err) {
+      console.warn("[Firestore] Lecture Pilotage impossible :", err);
+    }
+    return null;
+  }
+
+  /**
+   * Écoute en temps réel les mises à jour Firestore (multi-postes / multi-managers)
+   */
+  function subscribePilotageRealtime() {
+    return onSnapshot(
+      DOC_PILOTAGE,
+      (snap) => {
+        if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+        const remote = snap.data();
+        if (typeof window.local === "object" && window.local) {
+          if (Array.isArray(remote.agents)) window.local.agents = remote.agents;
+          if (Array.isArray(remote.audits)) window.local.audits = remote.audits;
+          if (Array.isArray(remote.history)) window.local.history = remote.history;
+          if (typeof remote.sampleRate === "number") window.local.sampleRate = remote.sampleRate;
+          window.local.lastSync = new Date().toISOString();
+          if (typeof window.saveLocal === "function") window.saveLocal();
+          if (typeof window.render === "function") window.render();
+          if (typeof window.renderHistory === "function") window.renderHistory();
+        }
+      },
+      (err) => {
+        console.warn("[Firestore] Listener temps réel interrompu :", err);
+      }
+    );
+  }
+
+  /**
+   * Sauvegarde les préférences générales de l'espace manager dans Firestore
+   */
+  async function saveManagerPrefsToFirestore(prefs) {
+    try {
+      await setDoc(
+        DOC_PREFS,
+        {
+          prefs,
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      console.warn("[Firestore] Sauvegarde préférences impossible :", err);
+    }
+  }
+
+  // Expose les fonctions globalement pour les raccorder à vos boutons existants
+  window.batmaxFirestore = {
+    db,
+    pushPilotageToFirestore,
+    pullPilotageFromFirestore,
+    subscribePilotageRealtime,
+    saveManagerPrefsToFirestore
+  };
+
+  // Démarre l'écoute temps réel dès que la page est prête
+  subscribePilotageRealtime();
+</script>
 </body></html>
