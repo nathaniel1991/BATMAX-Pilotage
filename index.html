@@ -80,7 +80,7 @@
   </div>
   <form class="login-body" id="globalLoginForm">
    <div class="login-error" id="globalLoginError" role="alert">Adresse e-mail ou mot de passe incorrect, ou compte désactivé.</div>
-   <div class="login-field"><label for="globalLoginEmail">Adresse e-mail</label><input id="globalLoginEmail" type="email" autocomplete="username" placeholder="nom@entreprise.com" required></div>
+   <div class="login-field"><label for="globalLoginEmail">Identifiant de connexion</label><input id="globalLoginEmail" type="text" inputmode="email" autocomplete="username" placeholder="Identifiant ou adresse e-mail du compte BATMAX" required></div>
    <div class="login-field password-field"><label for="globalLoginPassword">Mot de passe</label><div class="password-input-wrap"><input id="globalLoginPassword" type="password" autocomplete="current-password" placeholder="Votre mot de passe" required><button type="button" class="password-hold-eye" id="passwordHoldEye" aria-label="Maintenir pour afficher le mot de passe" title="Maintenir pour afficher">◉</button></div></div>
    <button type="button" class="forgot-password-link" id="forgotPasswordBtn">Mot de passe oublié ?</button>
    <button class="login-submit" id="globalLoginSubmit" type="submit">Se connecter</button>
@@ -274,7 +274,7 @@ async function submitPasswordResetRequest(){
  const email=document.getElementById('globalLoginEmail').value.trim().toLowerCase();
  const error=document.getElementById('globalLoginError');
  const status=document.getElementById('globalLoginStatus');
- if(!email){error.textContent='Saisis ton adresse e-mail pour recevoir le lien de réinitialisation.';error.classList.add('show');document.getElementById('globalLoginEmail').focus();return}
+ if(!email){error.textContent='Saisis l’adresse e-mail utilisée comme identifiant dans Gestion des accès BATMAX pour recevoir le lien de réinitialisation.';error.classList.add('show');document.getElementById('globalLoginEmail').focus();return}
  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){error.textContent='Veuillez saisir une adresse e-mail valide.';error.classList.add('show');return}
  let target;
  try{
@@ -370,39 +370,115 @@ loadModule('academy');
 const loginForm=document.getElementById('globalLoginForm');
 loginForm.addEventListener('submit',async e=>{
  e.preventDefault();
- const email=document.getElementById('globalLoginEmail').value.trim().toLowerCase();
+ const identifier=document.getElementById('globalLoginEmail').value.trim();
+ const loginEmail=identifier.toLowerCase();
  const password=document.getElementById('globalLoginPassword').value;
  const error=document.getElementById('globalLoginError'),submit=document.getElementById('globalLoginSubmit'),status=document.getElementById('globalLoginStatus');
- error.classList.remove('show');submit.disabled=true;submit.textContent='Vérification sécurisée…';status.textContent='Vérification du compte BATMAX…';
+ error.classList.remove('show');submit.disabled=true;submit.textContent='Vérification sécurisée…';status.textContent='Recherche du compte BATMAX…';
+ let client=null;
  try{
-  const client=await getBatmaxSupabase();
-  const {data:authData,error:authError}=await client.auth.signInWithPassword({email,password});
-  if(authError||!authData.user)throw new Error('Adresse e-mail ou mot de passe incorrect.');
-  // Firestore est la source officielle du profil et des rôles.
-  // Compatibilité transitoire : si le profil n'a pas encore été migré,
-  // l'ancien profil Supabase est importé une seule fois sans écraser Firestore.
-  const firebase=window.BATMAX_FIREBASE;
-  if(!firebase)throw new Error('La base BATMAX n’est pas encore initialisée. Recharge la page.');
-  let profile=await firebase.readFirestore('batmax_accounts',authData.user.id);
-  if(!profile){
-    const {data:legacyProfile,error:profileError}=await client.from('profiles').select('id,email,full_name,role,is_active').eq('id',authData.user.id).single();
-    if(profileError||!legacyProfile)throw new Error('Profil BATMAX introuvable dans Firestore. Vérifie la migration des comptes ou contacte le Super Admin.');
-    profile={...legacyProfile};
-    await firebase.saveFirestore('batmax_accounts',authData.user.id,{...profile,migratedFrom:'legacy_profiles',migrationStatus:'imported'},false);
+  if(!identifier)throw new Error('Saisis l’identifiant indiqué dans Gestion des accès BATMAX.');
+  if(!password)throw new Error('Saisis le mot de passe associé à ce compte.');
+
+  // Gestion des accès BATMAX crée les comptes avec l’adresse e-mail comme identifiant.
+  // On normalise les espaces et la casse, sans modifier le mot de passe.
+  if(!loginEmail.includes('@')) {
+    throw new Error('L’identifiant de connexion attendu est l’adresse e-mail affichée dans Gestion des accès BATMAX.');
   }
-  if(profile.is_active===false){await client.auth.signOut();throw new Error('Accès bloqué par le Super Admin.');}
-  const roleMap={super_admin:'SUPER_ADMIN',co_formateur:'FORMATEUR',formateur:'FORMATEUR',agent:'AGENT',SUPER_ADMIN:'SUPER_ADMIN',FORMATEUR:'FORMATEUR',AGENT:'AGENT'};
-  const role=roleMap[profile.role];if(!role)throw new Error('Rôle BATMAX non reconnu.');
+
+  client=await getBatmaxSupabase();
+  const {data:authData,error:authError}=await client.auth.signInWithPassword({email:loginEmail,password});
+  if(authError||!authData.user) {
+    const message=String(authError?.message||'').toLowerCase();
+    if(message.includes('email not confirmed')) throw new Error('Cette adresse e-mail n’est pas encore confirmée dans le compte BATMAX.');
+    if(message.includes('invalid login credentials')||message.includes('invalid_credentials')) throw new Error('Identifiant ou mot de passe incorrect. Utilise exactement l’adresse e-mail affichée dans Gestion des accès BATMAX.');
+    throw new Error(authError?.message||'La vérification du compte BATMAX a échoué.');
+  }
+
+  const firebase=window.BATMAX_FIREBASE;
+  if(!firebase)throw new Error('Firestore n’est pas initialisé. Recharge l’application puis réessaie.');
+
+  // 1) Le profil Firestore est prioritaire et doit être indexé par l’UID Auth.
+  let profile=null;
+  try { profile=await firebase.readFirestore('batmax_accounts',authData.user.id); }
+  catch(readError) { console.warn('[BATMAX] Lecture du profil Firestore impossible, tentative de compatibilité.',readError); }
+
+  // 2) Compatibilité avec les anciens comptes : recherche du profil Supabase par UID.
+  if(!profile){
+    const byId=await client.from('profiles')
+      .select('id,email,full_name,role,is_active')
+      .eq('id',authData.user.id)
+      .maybeSingle();
+    if(!byId.error && byId.data) profile=byId.data;
+  }
+
+  // 3) Certains anciens profils ont un identifiant différent de l’UID Auth.
+  // On tente alors une recherche par l’adresse e-mail vérifiée par Auth.
+  if(!profile && authData.user.email){
+    const byEmail=await client.from('profiles')
+      .select('id,email,full_name,role,is_active')
+      .ilike('email',authData.user.email.trim())
+      .maybeSingle();
+    if(!byEmail.error && byEmail.data) profile=byEmail.data;
+  }
+
+  if(!profile){
+    await client.auth.signOut();
+    throw new Error('Le mot de passe est valide, mais le profil BATMAX correspondant est introuvable. Vérifie que ce compte existe bien dans Gestion des accès et que son profil a été créé.');
+  }
+
+  const normalizedRole=String(profile.role||'').trim().toLowerCase()
+    .replace(/[ -]+/g,'_');
+  const roleMap={
+    super_admin:'SUPER_ADMIN',
+    superadmin:'SUPER_ADMIN',
+    manager:'SUPER_ADMIN',
+    co_formateur:'FORMATEUR',
+    coformateur:'FORMATEUR',
+    formateur:'FORMATEUR',
+    trainer:'FORMATEUR',
+    agent:'AGENT'
+  };
+  const role=roleMap[normalizedRole] || roleMap[String(profile.role||'').trim().toUpperCase()];
+  const isActive=profile.is_active!==false && profile.active!==false;
+  if(!isActive){
+    await client.auth.signOut();
+    throw new Error('Ce compte est désactivé ou bloqué dans Gestion des accès BATMAX. Contacte le Super Admin.');
+  }
+  if(!role){
+    await client.auth.signOut();
+    throw new Error('Le compte est trouvé, mais son rôle n’est pas reconnu. Vérifie le rôle dans Gestion des accès BATMAX.');
+  }
+
+  const email=String(profile.email||authData.user.email||loginEmail).trim().toLowerCase();
+  const canonicalProfile={
+    ...profile,
+    id:authData.user.id,
+    email,
+    full_name:profile.full_name||profile.name||email,
+    role:normalizedRole,
+    is_active:true
+  };
+
+  // Enregistre une seule fois le profil validé dans Firestore sans écraser
+  // les champs métier déjà présents sur le document.
+  await firebase.saveFirestore('batmax_accounts',authData.user.id,{
+    ...canonicalProfile,
+    authUid:authData.user.id,
+    lastLoginAtISO:new Date().toISOString(),
+    migratedFrom:profile.migratedFrom||'supabase_profiles'
+  },true);
+
   if(!loaded.has('academy'))throw new Error('Le module Academy n’est pas encore prêt. Réessaie.');
   const w=document.getElementById('academy').contentWindow;
   if(!w||typeof w.BATMAX_setAuthenticatedUser!=='function')throw new Error('Le pont de connexion Academy n’est pas prêt.');
-  const user=w.BATMAX_setAuthenticatedUser(profile);
-  window.BATMAX_SESSION_USER={id:profile.id,name:profile.full_name||profile.email,email:profile.email,role};
+  w.BATMAX_setAuthenticatedUser(canonicalProfile);
+  window.BATMAX_SESSION_USER={id:authData.user.id,name:canonicalProfile.full_name,email,role};
   renderBatmaxNotifications();
   document.getElementById('globalLoginScreen').hidden=true;
   document.querySelector('.app').classList.remove('auth-locked');
   document.getElementById('sessionUser').hidden=false;
-  document.getElementById('sessionUserName').textContent=profile.full_name||profile.email;
+  document.getElementById('sessionUserName').textContent=canonicalProfile.full_name;
   document.getElementById('sessionUserRole').textContent=role==='SUPER_ADMIN'?'Super Admin':role==='FORMATEUR'?'CO / Formateur':'Agent';
   const control=document.querySelector('.preview-profile-control');if(control)control.hidden=role!=='SUPER_ADMIN';
   document.querySelector('.notice').hidden=true;
@@ -410,7 +486,9 @@ loginForm.addEventListener('submit',async e=>{
   if(role==='FORMATEUR')loadModule('pilotage');else if(role==='AGENT')loadModule('academy');else loadModule(appPrefs.startup||'pilotage');
   applyPreviewShell();status.textContent='';
  }catch(err){
-  console.warn('Connexion BATMAX refusée :',err);error.textContent=err.message||'Connexion impossible. Vérifie tes identifiants.';error.classList.add('show');status.textContent='';
+  console.warn('Connexion BATMAX refusée :',err);
+  error.textContent=err.message||'Connexion impossible. Vérifie ton identifiant et ton mot de passe.';
+  error.classList.add('show');status.textContent='';
  }finally{submit.disabled=false;submit.textContent='Se connecter';}
 });
 document.getElementById('globalLogoutBtn').addEventListener('click',async()=>{
